@@ -300,9 +300,9 @@ static void task(void *arg) {
         }
 
         // wait if both tx/rx want wait
+        bool tx_idle = (uxQueueMessagesWaiting(dev.tx_.reqs) == 0) && (dev.tx_.pkt == nullptr);
         if ((dev.task_.init_good && !dev.task_.error) && // no macphy errors
-            (uxQueueMessagesWaiting(dev.tx_.reqs) == 0) && // no queued tx
-            ((dev.tx_.pkt == nullptr) || (dev.tx_.free_chunks == 0)) && // no current tx or tx buffer full
+            (tx_idle || (dev.tx_.free_chunks == 0)) && // no queued/current tx or tx buffer full
             (dev.rx_.pend_chunks == 0)) { // no rx
             wait = true;
         }
