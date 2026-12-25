@@ -45,8 +45,8 @@ static void fill_tx_chunk(Eth &dev, OASPI::tx_chunk_t &chunk, bool add) {
             dev.tx_.len -= chunk.data.size();
         }
         if (dev.tx_.len == 0) {
-            dev.tx_.packets.fetch_add(1);
-            dev.tx_.bytes.fetch_add(Packet::HDR_LEN + dev.tx_.pkt->len_);
+            dev.tx_.packets.fetch_add(1, std::memory_order_relaxed);
+            dev.tx_.bytes.fetch_add(Packet::HDR_LEN + dev.tx_.pkt->len_, std::memory_order_relaxed);
             dev.pkt_free(dev.tx_.pkt);
             dev.tx_.pkt = nullptr;
             xSemaphoreTake(dev.callbacks_.lock, portMAX_DELAY);
@@ -110,8 +110,8 @@ static void add_rx_buffer(Eth &dev, std::span<uint8_t> buffer, bool start, bool 
             if (OASPI::fcs_check(*dev.rx_.pkt)) {
                 Packet *rx_new = dev.pkt_alloc(false);
                 if (rx_new) {
-                    dev.rx_.packets.fetch_add(1);
-                    dev.rx_.bytes.fetch_add(Packet::HDR_LEN + dev.rx_.pkt->len_);
+                    dev.rx_.packets.fetch_add(1, std::memory_order_relaxed);
+                    dev.rx_.bytes.fetch_add(Packet::HDR_LEN + dev.rx_.pkt->len_, std::memory_order_relaxed);
                     bool taken = false;
                     xSemaphoreTake(dev.callbacks_.lock, portMAX_DELAY);
                     for (auto &[cb, arg]: dev.callbacks_.rx_cb) {
@@ -230,7 +230,6 @@ static bool process_rx_chunk(Eth &dev, OASPI::rx_chunk_t &chunk) {
 static void task(void *arg) {
     configASSERT(arg != nullptr);
     Eth &dev = *reinterpret_cast<Eth*>(arg);
-    dev.task_.init_good = false;
     bool wait = false;
     while (true) {
         // fixed wait time to quickly detect unintended resets
@@ -242,10 +241,15 @@ static void task(void *arg) {
         // init macphy if needed
         if (!dev.task_.init_good) {
             dev.task_.init_good = dev.oaspi_.reset();
-        }
-        if (!dev.task_.init_good) {
-            dev.task_.error = true;
-            continue;
+            if (dev.task_.init_good) {
+                std::atomic_thread_fence(std::memory_order_acquire); // so bucket_set() correct
+                dev.bucket_.level = dev.bucket_.size;
+                dev.bucket_.lowest = dev.bucket_.size;
+                dev.bucket_.last = xTaskGetTickCount();
+            } else {
+                dev.task_.error = true;
+                continue;
+            }
         }
 
         // pull next packet
@@ -280,24 +284,35 @@ static void task(void *arg) {
         dev.oaspi_.data_transfer(std::span(dev.tx_.chunks).subspan(0, num_chunks), std::span(dev.rx_.chunks).subspan(0, num_chunks));
 
         // process rx chunks
-        bool error = false;
         for (size_t i = 0; i < num_chunks; i++) {
             if (!process_rx_chunk(dev, dev.rx_.chunks[i])) {
-                error = true;
                 break;
             }
         }
 
-        // sleep if enough errors to prevent tight loop
-        if (error) {
-            dev.task_.errors++;
-            if (dev.task_.errors > 100) {
-                dev.task_.errors = 100;
-                vTaskDelay(pdMS_TO_TICKS(10));
-            }
+        // bandwidth limit
+        auto now = xTaskGetTickCount();
+        size_t elapsed = now - dev.bucket_.last;
+        dev.bucket_.last = now;
+        size_t fill = 0;
+        if (__builtin_mul_overflow(dev.bucket_.rate, elapsed, &fill) ||
+            ((dev.bucket_.size - dev.bucket_.level) <= fill)) {
+            dev.bucket_.level = dev.bucket_.size;
         } else {
-            dev.task_.errors = 0;
+            dev.bucket_.level += fill;
         }
+        size_t leak = num_chunks;
+        if (leak >= dev.bucket_.level) {
+            dev.bucket_.level = 0;
+        } else {
+            dev.bucket_.level -= leak;
+        }
+        if (dev.bucket_.level == 0) {
+            // force macphy reset on empty bucket
+            dev.task_.init_good = false;
+            dev.task_.error = true;
+        }
+        dev.bucket_.lowest = std::min(dev.bucket_.lowest, dev.bucket_.level);
 
         // wait if both tx/rx want wait
         bool tx_idle = (uxQueueMessagesWaiting(dev.tx_.reqs) == 0) && (dev.tx_.pkt == nullptr);
@@ -323,6 +338,9 @@ Eth::Eth(OASPI &oaspi, int_set_callback_t int_set) : oaspi_(oaspi), int_set_(int
         }
     }
 
+    task_.init_good = false;
+    bucket_.rate = DEFAULT_BUCKET_RATE;
+    bucket_.size = DEFAULT_BUCKET_SIZE;
     callbacks_.lock = xSemaphoreCreateMutexStatic(&callbacks_.lock_buffer);
     tx_.reqs = xQueueCreateStatic(tx_.reqs_buf.size(), sizeof(Packet*),
         reinterpret_cast<uint8_t*>(tx_.reqs_buf.data()), &tx_.reqs_data);
@@ -426,15 +444,34 @@ bool Eth::send(Packet *pkt, bool wait) {
 }
 
 std::tuple<uint32_t, uint32_t> Eth::get_packets() {
-    return { tx_.packets.exchange(0), rx_.packets.exchange(0) };
+    return {
+        tx_.packets.exchange(0, std::memory_order_relaxed),
+        rx_.packets.exchange(0, std::memory_order_relaxed)
+    };
 }
 
 std::tuple<uint32_t, uint32_t> Eth::get_bytes() {
-    return { tx_.bytes.exchange(0), rx_.bytes.exchange(0) };
+    return {
+        tx_.bytes.exchange(0, std::memory_order_relaxed),
+        rx_.bytes.exchange(0, std::memory_order_relaxed)
+    };
 }
 
 bool Eth::error() {
     return task_.error;
+}
+
+void Eth::bucket_set(size_t rate, size_t size) {
+    // to avoid atomics/locks, not race condition safe if macphy resets during call
+    // technically should make init_good volatile but OS calls force compiler to reload anyway
+    bucket_.rate = rate;
+    bucket_.size = size;
+    std::atomic_thread_fence(std::memory_order_release);
+    task_.init_good = false; // trigger macphy reset to load new values
+}
+
+size_t Eth::bucket_min() {
+    return bucket_.lowest;
 }
 
 std::optional<Time> Eth::timestamp_read(uint32_t id) {

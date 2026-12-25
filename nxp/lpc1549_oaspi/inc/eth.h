@@ -80,6 +80,8 @@ public:
 #else
     static constexpr size_t MAX_CHUNKS = 8;
 #endif
+    static constexpr size_t DEFAULT_BUCKET_RATE = 30000 / configTICK_RATE_HZ; // chunks/tick (T1S maxes out at ~14.9k pkt/sec or ~30k chunk/sec)
+    static constexpr size_t DEFAULT_BUCKET_SIZE = DEFAULT_BUCKET_RATE * pdMS_TO_TICKS(100); // chunks
 
     Eth(OASPI &oaspi, int_set_callback_t int_set);
     ~Eth();
@@ -100,6 +102,9 @@ public:
     std::tuple<uint32_t, uint32_t> get_bytes(); // tx, rx
     bool error();
 
+    void bucket_set(size_t rate, size_t size);
+    size_t bucket_min();
+
     std::optional<Time> timestamp_read(uint32_t id);
 
 private:
@@ -112,8 +117,12 @@ private:
         std::array<StackType_t, configETH_STACK_SIZE> stack;
         TaskHandle_t handle;
         bool error, init_good;
-        size_t errors;
     } task_{};
+    struct {
+        size_t rate, size;
+        size_t level, lowest;
+        TickType_t last;
+    } bucket_{};
     struct {
         StaticSemaphore_t lock_buffer;
         SemaphoreHandle_t lock;
@@ -140,5 +149,7 @@ private:
         std::atomic<uint32_t> packets, bytes;
     } rx_{};
 };
+
+static_assert(std::atomic<uint32_t>::is_always_lock_free);
 
 };
