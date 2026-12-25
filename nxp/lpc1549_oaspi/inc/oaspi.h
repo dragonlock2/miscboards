@@ -33,9 +33,11 @@ public:
 
     struct __attribute__((packed)) tx_chunk_t {
         union {
-            // using uint8_t is messier but should be endian agnostic
-            // MSVC, GCC, and Clang order bitfields from low to high
+            // using uint8_t bc little-endian would need confusing reordering
+            // MSVC, GCC, and Clang order bitfields from low to high on little-endian
+            // and high to low on big-endian
             struct {
+#if defined(_MSC_VER) || (defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__))
                 uint8_t RSVD0 : 5;
                 uint8_t NORX  : 1;
                 uint8_t SEQ   : 1;
@@ -50,6 +52,22 @@ public:
                 uint8_t P     : 1;
                 uint8_t RSVD2 : 5;
                 uint8_t TSC   : 2;
+#elif defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_BIG_ENDIAN__) // untested
+                uint8_t DNC   : 1;
+                uint8_t SEQ   : 1;
+                uint8_t NORX  : 1;
+                uint8_t RSVD0 : 5;
+                uint8_t VS    : 2;
+                uint8_t DV    : 1;
+                uint8_t SV    : 1;
+                uint8_t SWO   : 4;
+                uint8_t RSVD1 : 1;
+                uint8_t EV    : 1;
+                uint8_t EBO   : 6;
+                uint8_t TSC   : 2;
+                uint8_t RSVD2 : 5;
+                uint8_t P     : 1;
+#endif
             };
             std::array<uint8_t, 4> header;
         };
@@ -60,6 +78,7 @@ public:
         std::array<uint8_t, CHUNK_SIZE> data;
         union {
             struct {
+#if defined(_MSC_VER) || (defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__))
                 uint8_t RCA  : 5;
                 uint8_t SYNC : 1;
                 uint8_t HDRB : 1;
@@ -75,6 +94,23 @@ public:
                 uint8_t TXC  : 5;
                 uint8_t RTSP : 1;
                 uint8_t RTSA : 1;
+#elif defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_BIG_ENDIAN__) // untested
+                uint8_t EXST : 1;
+                uint8_t HDRB : 1;
+                uint8_t SYNC : 1;
+                uint8_t RCA  : 5;
+                uint8_t VS   : 2;
+                uint8_t DV   : 1;
+                uint8_t SV   : 1;
+                uint8_t SWO  : 4;
+                uint8_t FD   : 1;
+                uint8_t EV   : 1;
+                uint8_t EBO  : 6;
+                uint8_t RTSA : 1;
+                uint8_t RTSP : 1;
+                uint8_t TXC  : 5;
+                uint8_t P    : 1;
+#endif
             };
             std::array<uint8_t, 4> footer;
         };
